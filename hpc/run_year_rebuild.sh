@@ -383,13 +383,41 @@ cc_failed_days() {
     done
     echo "$idx"
 }
-# --- end cold copy retry ---
+
+# Of the failed tasks $3 (indices from $1, as cc_failed_days gives them), the first and
+# last day whose last token since $2 (the array's submission) is CC_INCOMPLETE: a wrfout
+# it reads is not on disk. "FIRST LAST", empty if none (#75).
+cc_missing_window() {
+    local s0 i day last first="" final=""
+    s0=$(TZ=UTC date -d "$1" +%s)
+    for i in ${3//,/ }; do
+        day=$(TZ=UTC date -d "@$(( s0 + i * 86400 ))" +%F)
+        last=$(awk -F' [|] ' -v d="$day" -v since="$2" \
+            '$2 == d && $3 ~ /^CC_/ && $1 >= since {tok = $3} END {print tok}' "$CC_STATUS_LOG" 2>/dev/null)
+        [ "$last" = "CC_INCOMPLETE" ] || continue
+        [ -n "$first" ] || first="$day"
+        final="$day"
+    done
+    [ -z "$first" ] || echo "${first} ${final}"
+}
+
+# "label sd ed idx dlog offset" of each array whose failed days wait for their missing
+# wrfout to be fetched again before they are written once more (#75).
+CC_REFETCH=()
+REFETCH_PARALLEL=2   # beside the next phase's 6 streams: 8, the most #69 measured
 
 # Once an array has left the queue, its days that failed (CC_ERROR) or still miss a wrfout
 # (CC_INCOMPLETE) are written again, once: a transient failure must not hold their wrfout
 # to the end of the campaign. What fails twice waits for a person (CC_RETRY_EXHAUSTED).
+# A day missing a wrfout is not written again at once: nothing would have fetched it, and
+# three times in the 2019-2025 campaign the retry failed within seconds on the same file
+# (0 B from the relay, whole when fetched hours later), the day left for a person. Its
+# days' window is fetched again first by a chain of its own (`<label>_rf`, re-entrant: only
+# what an undelivered day reads and is not on disk), launched here and never waited on in
+# place -- this runs inside wait_chain's poll -- and the retry goes once that chain has
+# ended, at a later poll (cc_refetch_poll). Still one retry: a file 0 B again is exhausted.
 cc_retry_failed() {
-    local i label sd ed jid retried submitted idx rc
+    local i label sd ed jid retried submitted idx rc win rf_sd rf_ed rf dlog off
     for i in "${!CC_ARRAYS[@]}"; do
         read -r label sd ed jid retried submitted <<<"${CC_ARRAYS[$i]}"
         cc_array_done "$jid"; rc=$?
@@ -407,12 +435,44 @@ cc_retry_failed() {
         [ -n "$idx" ] || continue
         if [ "$retried" = "1" ]; then
             log "CC_RETRY_EXHAUSTED | ${label}: tasks ${idx} of ${sd}..${ed} failed twice; their wrfout wait for a person (see ${CC_STATUS_LOG})"
-        else
-            log "CC_RETRY | ${label}: tasks ${idx} of ${sd}..${ed} failed; written once more"
+            continue
+        fi
+        win=$(cc_missing_window "$sd" "$submitted" "$idx")
+        if [ -n "$win" ]; then
+            read -r rf_sd rf_ed <<<"$win"
+            rf="${label}_rf"
+            dlog="${LOG_DIR}/rebuild_${rf}_dl_driver.log"
+            # shellcheck disable=SC2046
+            if off=$(launch_chain download "$rf" "$dlog" \
+                    $(dl_args "$rf" "$rf_sd" 0 "$rf_ed" 23 "$REFETCH_PARALLEL")) && [ -n "$off" ]; then
+                log "CC_REFETCH | ${label}: tasks ${idx} of ${sd}..${ed} miss wrfout; ${rf_sd}..${rf_ed} fetched again (${rf}) before they are written once more"
+                CC_REFETCH+=("${label} ${sd} ${ed} ${idx} ${dlog} ${off}")
+                continue
+            fi
+            log "CC_REFETCH_FAILED | ${label}: the chain fetching ${rf_sd}..${rf_ed} again did not start; written once more as they are"
+        fi
+        log "CC_RETRY | ${label}: tasks ${idx} of ${sd}..${ed} failed; written once more"
+        cc_submit_array "$label" "$sd" "$ed" "$idx"
+    done
+}
+
+# The retry of each array in CC_REFETCH, once its chain has ended: "Window complete",
+# stopped by its flag, or silent past DEAD_MINUTES. Whatever it brought, the days are
+# written once more; what is still missing then ends CC_RETRY_EXHAUSTED (#75).
+cc_refetch_poll() {
+    local i label sd ed idx dlog off
+    for i in "${!CC_REFETCH[@]}"; do
+        read -r label sd ed idx dlog off <<<"${CC_REFETCH[$i]}"
+        if chain_log_says "$dlog" "$off" "Window complete" \
+                || chain_log_says "$dlog" "$off" "STOP flag present" \
+                || [ -z "$(find "$dlog" -mmin "-${DEAD_MINUTES}" 2>/dev/null)" ]; then
+            unset 'CC_REFETCH[i]'
+            log "CC_RETRY | ${label}: tasks ${idx} of ${sd}..${ed} failed; their wrfout fetched again, written once more"
             cc_submit_array "$label" "$sd" "$ed" "$idx"
         fi
     done
 }
+# --- end cold copy retry ---
 
 queued_cold_copy() {
     local out
@@ -462,7 +522,7 @@ nas_push_bg() {
 cc_sweep() {
     [ "$COLD_COPY" = "true" ] || return 0
     local before after
-    [ "${1:-}" = "final" ] || { nas_push_bg; cc_retry_failed; }
+    [ "${1:-}" = "final" ] || { nas_push_bg; cc_retry_failed; cc_refetch_poll; }
     cc_read_lost || log "CC_LOST_KEPT | sweep: pipeline.lost_wrfouts not valid (see above); the last valid list is used"
     before=$(grep -c CC_WRFOUT_DELETED "$CC_STATUS_LOG" 2>/dev/null); before=${before:-0}
     if ! COLD_COPY_DAY="$COLD_COPY_DAY" timeout 1800 "$UV" run python hpc/cold_copy_day.py sweep \
@@ -508,12 +568,12 @@ wait_for_quota() {
 }
 
 dl_args() {
-    local label="$1" sd="$2" sh="$3" ed="$4" eh="$5"
+    local label="$1" sd="$2" sh="$3" ed="$4" eh="$5" streams="${6:-$FETCH_PARALLEL}"
     echo "window.start_date=${sd} window.start_hour=${sh} window.end_date=${ed} window.end_hour=${eh}" \
          "pipeline.download_only=true paths.wrfout_dir=${STAGING_DIR}" \
          "pipeline.cold_copy=${COLD_COPY} paths.cold_copy_dir=${COLD_COPY_DIR}" \
          "pipeline.cold_copy_span=[${CC_FIRST_DAY},${CC_LAST_DAY}] paths.cold_copy_day=${COLD_COPY_DAY}" \
-         "batch.fetch_parallel=${FETCH_PARALLEL} batch.size=${MAX_QUEUED} batch.max_queued_converts=0" \
+         "batch.fetch_parallel=${streams} batch.size=${MAX_QUEUED} batch.max_queued_converts=0" \
          "paths.status_log=${LOG_DIR}/rebuild_${label}_dl_status.log" \
          "paths.driver_log=${LOG_DIR}/rebuild_${label}_dl_driver.log" \
          "paths.stop_flag=${LOG_DIR}/rebuild_${label}_dl.stop"
@@ -711,7 +771,8 @@ if [ "$COLD_COPY" = "true" ]; then
     while :; do
         check_stop
         cc_sweep
-        if nq=$(queued_cold_copy) && [ "$nq" -eq 0 ] && [ ${#CC_ARRAYS[@]} -eq 0 ]; then break; fi
+        if nq=$(queued_cold_copy) && [ "$nq" -eq 0 ] && [ ${#CC_ARRAYS[@]} -eq 0 ] \
+                && [ ${#CC_REFETCH[@]} -eq 0 ]; then break; fi
         sleep "$POLL_SECONDS"
     done
     log "CC_QUEUE_EMPTY | every Cold Copy array left the queue, retries included"
